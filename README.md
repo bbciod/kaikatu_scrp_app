@@ -116,6 +116,12 @@ python scraper/scrape.py --geocode-backfill              # 全件（未取得の
 python -m http.server 8080 -d docs   # http://localhost:8080 で確認
 ```
 
+### クラウド（Claude Code のクラウドセッション）で作業するとき
+
+`bash tools/cloud/setup.sh` で依存を入れ、`python tools/cloud/check.py` でネットワークを使わない点検（見本テスト・app.js の構文・データの要約）を行います。
+クラウドからは公式サイト（www.kaikatsu.jp）に繋がらないため、スクレイパー・AI補完・ジオコーディングは動きません。データの取得は GitHub Actions の手動実行か PC で行います。
+クラウドでできる作業とできない作業の一覧は [CLAUDE.md](CLAUDE.md) の「クラウドで作業するとき」にあります。
+
 `docs/index.html` を `file://` で直接ブラウザやプレビューパネルで開くと、
 ブラウザのセキュリティ制限で `fetch("data/stores.json")` が失敗し画面が真っ白になります。
 必ず上記のように簡易HTTPサーバー経由（`http://localhost:8080`）で開いてください。
