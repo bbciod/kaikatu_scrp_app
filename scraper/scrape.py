@@ -74,8 +74,40 @@ NIGHT_PACK_KEYS = ["8", "A", "B", "C"]
 NIGHT_PACK_KEY_BY_HOURS = {8: "8", 12: "A"}
 
 
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+MAX_TRIES = 3
+
+
+def http_get(url: str, **kwargs: Any) -> requests.Response:
+    """GET。429/5xx と通信エラーのときだけ間隔を空けて最大 MAX_TRIES 回まで試す。
+
+    429 は Retry-After（無ければ 30 秒から倍々）だけ待つ。制限は回避せず従う。
+    最後まで失敗したら最後の応答をそのまま返す（通信エラーなら例外を投げる）。
+    """
+    kwargs.setdefault("headers", HEADERS)
+    kwargs.setdefault("timeout", 20)
+    wait = 30.0
+    for attempt in range(1, MAX_TRIES + 1):
+        try:
+            res = requests.get(url, **kwargs)
+        except requests.RequestException:
+            if attempt == MAX_TRIES:
+                raise
+            time.sleep(wait)
+            wait *= 2
+            continue
+        if res.status_code not in RETRY_STATUSES or attempt == MAX_TRIES:
+            return res
+        retry_after = res.headers.get("Retry-After", "")
+        sleep_for = float(retry_after) if retry_after.isdigit() else wait
+        print(f"  {res.status_code} のため {sleep_for:.0f} 秒待って再試行します: {url}", file=sys.stderr)
+        time.sleep(sleep_for)
+        wait *= 2
+    raise AssertionError("unreachable")
+
+
 def fetch_text(url: str) -> str:
-    res = requests.get(url, headers=HEADERS, timeout=20)
+    res = http_get(url)
     res.raise_for_status()
     return res.text
 
@@ -93,17 +125,38 @@ def fetch_price_json(code: str) -> dict[str, Any] | None:
     料金画像のみの店舗ではレスポンスが空配列になるため None を返す。
     """
     url = PRICE_JSON_URL_TMPL.format(code=code)
-    res = requests.get(url, headers=HEADERS, timeout=20)
-    if res.status_code != 200:
-        return None
+    res = http_get(url)
+    if res.status_code == 404:
+        return None  # 料金JSONが無い店舗（料金画像のみ）。2026-12 時点では404を返す
+    # 404以外の失敗（429・5xx など）は「JSONが無い」と区別し、取得失敗として例外にする。
+    # ここで None を返すと画像の店舗とみなされ、正しい料金が消えてしまうため。
+    res.raise_for_status()
     try:
         data = res.json()
     except ValueError:
         return None
     if not data:
         return None
-    # 複数期間が入っている場合は先頭（基本料金）を採用する
-    return data[0]
+    return pick_base_price_entry(data)
+
+
+def pick_base_price_entry(entries: list[dict[str, Any]], now: datetime | None = None) -> dict[str, Any]:
+    """料金JSONの複数エントリから、ふだんの料金（期間指定なし）を選ぶ。
+
+    各エントリは start_date/end_date を持ち、期間限定の料金（年末年始など）が
+    並ぶ可能性がある。比較サイトはふだんの料金を載せたいので、期間指定の無い
+    エントリを優先する。無ければ今日を含む期間のもの、それも無ければ先頭。
+    """
+    base = [e for e in entries if not e.get("start_date") and not e.get("end_date")]
+    if base:
+        return base[0]
+    today = (now or datetime.now(timezone(timedelta(hours=9)))).strftime("%Y-%m-%d")
+    for e in entries:
+        start = str(e.get("start_date") or "").replace("/", "-")
+        end = str(e.get("end_date") or "").replace("/", "-")
+        if (not start or start <= today) and (not end or today <= end):
+            return e
+    return entries[0]
 
 
 def _num(value: Any) -> int | None:
@@ -519,6 +572,7 @@ class StoreRecord:
     price_image_url: str | None = None
     price_ocr_text: str = ""
     price_rows: list[dict[str, str]] = field(default_factory=list)
+    fetch_failed: bool = False
 
     def to_json(self) -> dict[str, Any]:
         r = self.raw
@@ -578,7 +632,7 @@ def collect(limit: int | None = None) -> list[dict[str, Any]]:
                 if record.price_image_url:
                     record.price_source = "image"
                     time.sleep(SLEEP_SECONDS)
-                    img_res = requests.get(record.price_image_url, headers=HEADERS, timeout=20)
+                    img_res = http_get(record.price_image_url)
                     img_res.raise_for_status()
                     # Gemini Vision APIによる数値化は別途 `--vision-backfill` で行う
                     # （無料枠の日次リクエスト数上限が低いプロジェクトでは、通常の
@@ -588,8 +642,12 @@ def collect(limit: int | None = None) -> list[dict[str, Any]]:
                     record.price_rows = parse_price_rows(ocr_text)
         except requests.RequestException as exc:
             print(f"  警告: {code} の取得に失敗しました ({exc})", file=sys.stderr)
+            record.fetch_failed = True
 
-        results.append(record.to_json())
+        item = record.to_json()
+        if record.fetch_failed:
+            item["fetch_failed"] = True  # carry_over_backfills が前回の料金を引き継いだあと消す
+        results.append(item)
         time.sleep(SLEEP_SECONDS)
 
     return results
@@ -640,7 +698,7 @@ def backfill_vision_prices(
         images = []
         for s in batch:
             try:
-                res = requests.get(s["price_image_url"], headers=HEADERS, timeout=20)
+                res = http_get(s["price_image_url"])
                 res.raise_for_status()
                 images.append(res.content)
             except requests.RequestException as exc:
@@ -868,10 +926,18 @@ def carry_over_backfills(data: list[dict[str, Any]], prev: list[dict[str, Any]])
     """
     prev_by_code = {s.get("store_code"): s for s in prev}
     carried_vision = 0
+    carried_failed = 0
     for s in data:
         old = prev_by_code.get(s.get("store_code"))
+        failed = s.pop("fetch_failed", False)
         if old is None:
             continue
+        if failed and old.get("price"):
+            # 今回の取得に失敗した店舗は、料金を消さずに前回の値を残す（古い可能性はある）
+            for k in ("price_source", "price", "price_image_url", "price_ocr_text", "price_rows"):
+                if k in old:
+                    s[k] = old[k]
+            carried_failed += 1
         if old.get("lat") is not None and old.get("lng") is not None:
             s["lat"], s["lng"] = old["lat"], old["lng"]
         if (
@@ -884,7 +950,26 @@ def carry_over_backfills(data: list[dict[str, Any]], prev: list[dict[str, Any]])
             s["price_source"] = "vision_ai"
             s["price"] = old["price"]
             carried_vision += 1
-    print(f"AI補完料金を引き継ぎ: {carried_vision} 店舗", file=sys.stderr)
+    print(f"AI補完料金を引き継ぎ: {carried_vision} 店舗 / 取得失敗のため前回料金を残した店舗: {carried_failed}", file=sys.stderr)
+
+
+def priced_count(data: list[dict[str, Any]]) -> int:
+    """料金の手がかりがある店舗数。料金画像の店（AI読取の前）も数える。
+    画像の差し替えで vision_ai → image に戻る店があっても安全装置が誤って止めないように。"""
+    return sum(
+        1 for s in data
+        if (s.get("price_source") in ("json", "vision_ai") and s.get("price"))
+        or (s.get("price_source") == "image" and s.get("price_image_url"))
+    )
+
+
+def check_shrink(prev: list[dict[str, Any]], data: list[dict[str, Any]], ratio: float = 0.9) -> str | None:
+    """全件スクレイプの結果が前回より大きく減っていれば、その理由を返す（問題なければ None）。"""
+    if len(data) < len(prev) * ratio:
+        return f"店舗数が前回 {len(prev)} → 今回 {len(data)} と大きく減った"
+    if priced_count(data) < priced_count(prev) * ratio:
+        return f"料金のある店舗数が前回 {priced_count(prev)} → 今回 {priced_count(data)} と大きく減った"
+    return None
 
 
 def main() -> None:
@@ -928,12 +1013,24 @@ def main() -> None:
     data = collect(limit=args.limit)
 
     # 既存出力があれば、過去のbackfill結果（座標・AI補完料金）を引き継ぐ。
+    prev: list[dict[str, Any]] = []
     if args.out.exists():
         try:
             prev = json.loads(args.out.read_text(encoding="utf-8"))
-            carry_over_backfills(data, prev)
         except (ValueError, OSError) as exc:
-            print(f"警告: 既存データからの引き継ぎに失敗しました ({exc})", file=sys.stderr)
+            print(f"警告: 既存データの読み込みに失敗しました ({exc})", file=sys.stderr)
+    if prev:
+        carry_over_backfills(data, prev)
+    for s in data:
+        s.pop("fetch_failed", None)
+
+    # 安全装置: 全件実行で店舗数か数値料金のある店舗数が前回の9割を下回ったら、
+    # サイト側の障害や制限とみなし、既存データを置き換えずにエラー終了する（CIはコミットしない）。
+    if args.limit is None and prev:
+        problem = check_shrink(prev, data)
+        if problem:
+            print(f"エラー: {problem}。既存データは置き換えません。", file=sys.stderr)
+            sys.exit(1)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")

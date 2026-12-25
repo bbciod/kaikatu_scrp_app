@@ -1,7 +1,7 @@
 """
 クラウドでもPCでも動く、ネットワークを使わない点検。
   python tools/cloud/check.py          （リポジトリの一番上のフォルダで動かす）
-1. scraper/scrape.py を読み込み、店舗マスタ・料金JSON・前回データ引き継ぎの処理を小さな見本で動かす
+1. scraper/scrape.py を読み込み、店舗マスタ・料金JSON・前回データ引き継ぎ・安全装置の処理を小さな見本で動かす
 2. docs/app.js の構文を node で確かめる（node が無ければ飛ばす）
 3. docs/data/stores.json の件数・都道府県別の店舗数・料金の出どころ・座標の有無・取得日時を表示する
 """
@@ -69,6 +69,29 @@ result(
     new[0]["lat"] == 35.0 and new[0]["price_source"] == "vision_ai"
     and new[1]["lat"] == 34.0 and new[1]["price_source"] == "image",
     json.dumps(new, ensure_ascii=False),
+)
+
+# 1-d. 料金JSONに期間限定のエントリが並んでも、ふだんの料金（期間指定なし）を選ぶ
+entries = [
+    {"start_date": "2026-12-27", "end_date": "2027-01-04", "id": "newyear"},
+    {"start_date": "", "end_date": "", "id": "base"},
+]
+result("1-d. ふだんの料金エントリの選択", scrape.pick_base_price_entry(entries)["id"] == "base")
+
+# 1-e. 取得に失敗した店舗は前回の料金を残す
+new = [{"store_code": "3", "lat": None, "lng": None, "price_source": "none", "price": None, "fetch_failed": True}]
+prev = [{"store_code": "3", "lat": 1.0, "lng": 2.0, "price_source": "json", "price": {"x": 3}}]
+scrape.carry_over_backfills(new, prev)
+result("1-e. 取得失敗の店舗の引き継ぎ", new[0]["price_source"] == "json" and "fetch_failed" not in new[0], json.dumps(new, ensure_ascii=False))
+
+# 1-f. 安全装置（店舗数・料金のある店舗数が前回の9割を下回ったら止める）
+p_ok = [{"price_source": "json", "price": {"x": 1}}] * 10
+p_bad = [{"price_source": "none", "price": None}] * 5 + p_ok[:5]
+p_img = [{"price_source": "image", "price": None, "price_image_url": "a.png"}] * 2 + p_ok[:8]
+result(
+    "1-f. 安全装置",
+    scrape.check_shrink(p_ok, p_ok) is None and scrape.check_shrink(p_ok, p_bad) is not None
+    and scrape.check_shrink(p_ok, p_ok[:8]) is not None and scrape.check_shrink(p_ok, p_img) is None,
 )
 
 # 2. UI の構文
