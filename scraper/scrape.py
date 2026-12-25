@@ -415,12 +415,16 @@ GEMINI_BATCH_PRICE_PROMPT = """これから複数枚の日本のネットカフ�
 4. category は座席タイプの実態に合わせて以下にマッピング。表の列見出しの文言に
    正確に対応させ、異なる列見出しを同じcategoryに重複させないこと
    （例えば「ブース」列と「ダーツ・ビリヤード・カラオケ」列が別々に存在する場合、
-   両方をbooth扱いにしてはいけない）:
+   両方をbooth扱いにしてはいけない）。公式サイトの数値料金データと同じ分け方にする:
    「オープンシート」「飲み放題カフェ」→ open
-   「ブース」（単独の見出し。ダーツ等の言及が無いもの）→ booth
-   「ダーツ・ビリヤード・カラオケ」「アミューズシート」など、ダーツ/ビリヤード/
-   カラオケ等のアミューズメント利用が前面に出た見出し → amuse
+   「ブース」で始まる見出し（「ブース・ダーツ・ビリヤード」「ブース・ファミリールーム・
+   ダーツ・ビリヤード」「ブース・ダーツ・ビリヤード・カラオケ」など、後ろにダーツ等が
+   続いていても）→ booth
+   「ブース」を含まない、ダーツ/ビリヤード/カラオケ等のアミューズメント利用が前面に
+   出た見出し（「ダーツ・ビリヤード・カラオケ」「アミューズシート」など）→ amuse
    「個室」「鍵付完全個室」「完全個室」→ private
+   鍵付完全個室の下に「ソファーマット」「VIPソファ」「快活ルーム」など複数の列がある
+   場合は、private には最も安い列（通常は左端）だけを出力する
    1枚の画像内で同じcategory値を複数回出力してはいけない（列ごとに一意のcategoryを割り当てる）。
 5. night_packs はナイトパック（「ナイトX時間パック」等）の時間数(hours)と平日/休日料金。複数ある場合は全て列挙してください。
 6. 金額は全て税込の数値のみ（円マークやカンマは含めない）。読み取れない項目は省略して構いません。
@@ -437,6 +441,9 @@ GEMINI_BATCH_PRICE_PROMPT = """これから複数枚の日本のネットカフ�
    ある行が不鮮明で読み取れない場合でも、後続の行の値を前に詰めて別の時間キーに割り当てては
    いけません（ラベルと値がズレる原因になります）。読み取れない行はそのキーを省略するだけに
    してください。
+9. 表の先頭にある「基本料金 最初の30分」の行の金額を weekday_basic_taxfee と weekend_basic_taxfee に、
+   その分数（通常30）を weekday_basic_time に必ず入れてください（休日も同額のことが多い。
+   休日の基本料金が別に書かれていればその値）。「以降10分ごと」の行は使わないこと。
 """
 
 
@@ -993,6 +1000,10 @@ def main() -> None:
              "済みでも強制的に再抽出する（誤抽出の修正用）",
     )
     parser.add_argument(
+        "--redo-vision", action="store_true",
+        help="vision-backfill時に、既に vision_ai の店舗もすべて読み直す（読み取りルールを直したとき用）",
+    )
+    parser.add_argument(
         "--geocode-backfill",
         action="store_true",
         help="新規スクレイピングは行わず、既存の --out のデータのうち緯度経度が未設定の"
@@ -1006,6 +1017,9 @@ def main() -> None:
 
     if args.vision_backfill:
         force_codes = {c.strip() for c in args.force_codes.split(",") if c.strip()}
+        if args.redo_vision:
+            current = json.loads(args.out.read_text(encoding="utf-8"))
+            force_codes |= {s["store_code"] for s in current if s.get("price_source") == "vision_ai"}
         vision_max_requests = args.max_requests if args.max_requests is not None else 15
         backfill_vision_prices(args.out, batch_size=args.batch_size, max_requests=vision_max_requests, force_codes=force_codes)
         return

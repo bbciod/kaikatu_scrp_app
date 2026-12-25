@@ -35,7 +35,7 @@
   AI補完は `GEMINI_API_KEY` のSecretが登録されている場合のみ動き、未登録ならスキップする。
 - `.github/workflows/vision_backfill.yml` — `workflow_dispatch`（手動実行）で上記の
   `--vision-backfill` を実行するワークフロー。無料枠の日次上限に応じて`batch_size`/`max_requests`
-  を調整しながら、必要なら複数日に分けて手動実行する想定。
+  を調整しながら、必要なら複数日に分けて手動実行する想定。読み取りルールを直したときは `redo_vision` にチェックを入れると、AI読取済みの店舗もすべて読み直す。
 - `scraper/scrape.py --geocode-backfill` — 地図表示用に、各店舗の住所から緯度経度(lat/lng)を
   ジオコーディングして `docs/data/stores.json` に書き込む。**APIキー不要・無料の国土地理院(GSI)
   ジオコーディングAPI**を第一候補に使用する（日本の住所を番地レベルまで高精度に解決できる）。

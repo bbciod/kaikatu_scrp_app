@@ -11,6 +11,11 @@ on:
         description: "1回の実行で送る最大リクエスト数（無料枠の日次上限に応じて調整）"
         required: false
         default: "15"
+      redo_vision:
+        description: "AI読取済みの店舗もすべて読み直す（読み取りルールを直したとき用）"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -34,7 +39,8 @@ jobs:
         run: |
           python scraper/scrape.py --vision-backfill \
             --batch-size "${{ github.event.inputs.batch_size }}" \
-            --max-requests "${{ github.event.inputs.max_requests }}"
+            --max-requests "${{ github.event.inputs.max_requests }}" \
+            ${{ github.event.inputs.redo_vision == 'true' && '--redo-vision' || '' }}
 
       - name: Commit updated data
         run: |
